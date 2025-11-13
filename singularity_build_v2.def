@@ -1,0 +1,195 @@
+Bootstrap: docker
+From: rust:1.89-slim
+
+%labels
+    Author YourName
+    Version v0.1
+    Description "Rust BAM reader with noodles"
+
+%post
+    # Install system deps (if you want wget, unzip, etc.)
+    apt-get update && apt-get install -y \
+        pkg-config \
+        libssl-dev \
+        wget \
+        default-jre \
+        python3 \
+        python3-pip \
+        && rm -rf /var/lib/apt/lists/*
+
+    # Install python deps
+    pip3 install pyspark --break-system-packages
+    # Set up project dir
+    mkdir -p /opt/bam_reader
+    cd /opt/bam_reader
+
+    # Create a dummy Cargo project
+    cargo new --bin bam_reader
+    cd bam_reader
+
+    # Add noodles dep
+    echo 'noodles-bam = "0.83.0"' >> Cargo.toml
+    echo 'noodles-sam = "0.79.0"' >> Cargo.toml
+    echo 'bstr = "1.9"' >> Cargo.toml
+    echo 'csv = "1.3"' >> Cargo.toml # For writing CSV files
+    echo 'arrow = "56.1.0"' >> Cargo.toml # For Apache Arrow support
+    echo 'parquet = "56.1.0"' >> Cargo.toml # For Parquet support
+
+    # Replace main.rs with our BAM reader code
+    cat > src/main.rs <<'EOF'
+use noodles_bam as bam;
+use noodles_sam as sam;
+use noodles_sam::alignment::record::data::field::{Tag};
+use noodles_sam::alignment::record::data::field::value::Value;
+use bstr::ByteSlice;
+use std::{collections::HashSet, env, fs::File, sync::Arc};
+// use csv::Writer; // For writing CSV files
+use arrow::array::{StringArray, ArrayRef};
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = env::args().collect();
+    let bam_path = args.get(1).expect("missing BAM file path");
+    let parquet_path = args.get(2).expect("missing Parquet output path");
+    let max_reads: Option<usize> = args.get(3).map(|s| s.parse().expect("max reads must be a number"));
+
+    let chunk_size: usize = std::env::args()
+        .nth(3)
+        .map(|s| s.parse().expect("Chunk size must be a number"))
+        .unwrap_or(100_000); // default 100k reads per batch
+
+    // Arrow schema
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("CB", DataType::Utf8, false),
+        Field::new("UB", DataType::Utf8, false),
+        Field::new("RE", DataType::Utf8, false),
+    ]));
+
+    let file = File::create(parquet_path)?;
+    let props = WriterProperties::builder().build();
+    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props))?;
+
+    // Open BAM file
+    let bamfile = File::open(bam_path)?;
+    let mut reader = bam::io::Reader::new(bamfile);
+
+    let _header: sam::Header = reader.read_header()?;
+
+
+    // list of [cell, UMI, RE]
+    let mut rows: Vec<(String, String, String)> = Vec::new();
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut count: usize = 0;
+
+    let mut cb_vec: Vec<String> = Vec::new();
+    let mut ub_vec: Vec<String> = Vec::new();
+    let mut re_vec: Vec<String> = Vec::new();
+
+    for rec_res in reader.records() {
+        let record = rec_res?;
+        count += 1;
+        
+        if let Some(max) = max_reads {
+            if count > max {
+                break;
+            }
+        }
+        let mut cb: Option<String> = None;
+        let mut ub: Option<String> = None;
+        let mut re: Option<String> = None;
+
+        // Scan all tags on this record
+        for result in record.data().iter() {
+            let (tag, value) = result?;
+
+            let tag_str = std::str::from_utf8(tag.as_ref()).unwrap_or("??");
+            match (tag_str, value) {
+                ("CB", Value::String(s)) => cb = Some(s.to_string()),
+                ("UB", Value::String(s)) => ub = Some(s.to_string()),
+                ("RE", Value::Character(s)) => re = Some(s.to_string()),
+                _ => {}
+            }
+        }
+
+        if let (Some(cb), Some(ub), Some(re)) = (cb, ub, re) {
+            cb_vec.push(cb);
+            ub_vec.push(ub);
+            re_vec.push(re);
+        }
+        // println!("({}, {}, {})", cb_vec.last().unwrap(), ub_vec.last().unwrap(), re_vec.last().unwrap());
+        // Write a batch when we hit chunk_size
+        if cb_vec.len() >= chunk_size {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(cb_vec.clone())) as ArrayRef,
+                    Arc::new(StringArray::from(ub_vec.clone())) as ArrayRef,
+                    Arc::new(StringArray::from(re_vec.clone())) as ArrayRef,
+                ],
+            )?;
+
+            writer.write(&batch)?;
+            cb_vec.clear();
+            ub_vec.clear();
+            re_vec.clear();
+        }
+
+        if count % 100_000 == 0 {
+            eprintln!("Processed {} reads...", count);
+        }
+    }
+    // Write remaining rows
+    if !cb_vec.is_empty() {
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(cb_vec)) as ArrayRef,
+                Arc::new(StringArray::from(ub_vec)) as ArrayRef,
+                Arc::new(StringArray::from(re_vec)) as ArrayRef,
+            ],
+        )?;
+        writer.write(&batch)?;
+    }
+
+    writer.close()?;
+    eprintln!("Finished processing {} reads.", count);
+
+    Ok(())
+}
+
+
+
+EOF
+
+    # Build the project (downloads + compiles crates now)
+    cargo build --release
+
+    # Move binary somewhere clean
+    mv target/release/bam_reader /usr/local/bin/bam_reader
+
+    # Clean up to shrink image
+    cd /
+    rm -rf /opt/bam_reader
+
+%files
+    dedup_aggregate.py /usr/local/bin/dedup_aggregate.py
+
+%environment
+    # Add binary to PATH
+    export PATH=/usr/local/bin:$PATH
+
+%runscript
+    export BAM_INPUT="${BAM_INPUT:-$1}"
+    export PARQUET_OUTPUT="${PARQUET_OUTPUT:-$2}"
+    export OUTPUT_FILE="${OUTPUT_FILE:-$3}"
+    export MAX_READS="${MAX_READS:-$4}"
+    export SAMPLE_NAME="${SAMPLE_NAME:-$5}"
+    export CHUNK_SIZE="${CHUNK_SIZE:-100000}"
+    bam_reader "$BAM_INPUT" "$PARQUET_OUTPUT" "$MAX_READS"
+    python3 /usr/local/bin/dedup_aggregate.py "$OUTPUT_FILE" "$PARQUET_OUTPUT"
+    #clean up intermediate parquet file and spark directory
+    rm "$PARQUET_OUTPUT"
+    rm -rf /tmp/spark-*
